@@ -106,8 +106,8 @@ def call_gemini(client, prompt, msg, user_input, model, reasoning_effort, temper
 # TODO: Decorator for retry loop
 def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "openai/gpt-oss-20b",
             reasoning_effort: str | None = "low", temperature: float = 0, sleep_s: float = 2,
-            provider: str = "groq", input_col: str | None = None) -> list[dict]:
-    """Runs llm on the dataframe containing context window; appends each row to out_path, skips rows already done"""
+            provider: str = "groq", input_col: str | None = None) -> None:
+    """Runs llm on the dataframe containing context window; results written to out_path, skips rows already done"""
     if provider == "groq":
         client, call = Groq(max_retries=0), call_groq
     elif provider == "gemini":
@@ -119,9 +119,8 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
     done = set()
     if out_path.exists():
         with open(out_path) as f:
-            done = {r["idx"] for r in map(json.loads, f) if r["prediction"] is not None}
+            done = {r["idx"] for r in map(json.loads, f) if "error" not in r}
 
-    preds = []
     with open(out_path, "a") as f:
         for i, (idx, row) in enumerate(df.iterrows()):
             if idx in done:
@@ -147,9 +146,16 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
                             raise
                         print(f"row {i}: rate limited, waiting {15 * (attempt + 1)}s")
                         sleep(15 * (attempt + 1))
+                blocked = (raw.get("prompt_feedback") or {}).get("block_reason")
+                if blocked is None:
+                    cands = raw.get("candidates") or []
+                    if cands and cands[0].get("finish_reason") == "SAFETY":
+                        blocked = "SAFETY"
+
                 row_dict = {"idx": int(idx),
                             "actual": row["cmd"],
                             "prediction": prediction,
+                            "blocked": blocked,
                             "message": msg,
                             "raw": raw,
                             "latency_s": latency_s,
@@ -163,7 +169,5 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
                             "raw": None,
                             "error": str(e),
                             }
-            preds.append(row_dict)
             f.write(json.dumps(row_dict, default=str) + "\n")
             f.flush()
-    return preds
