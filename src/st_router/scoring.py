@@ -78,11 +78,11 @@ def score(pred: pd.Series, target: pd.Series):
     return (exact, cmd_match)
 
 
-def run_mcnemar(model_right: pd.Series, base_right: pd.Series, name: str):
-    b = int((model_right & ~base_right).sum())  
-    c = int((~model_right & base_right).sum())  
-    a = int((model_right & base_right).sum())
-    d = int((~model_right & ~base_right).sum())
-    res = mcnemar([[a, b], [c, d]], exact=True)
-    print(f"{name}: both right={a}, only model={b}, only baseline={c}, both wrong={d}, p={res.pvalue:.3f}")
+def run_mcnemar(a: pd.Series, b: pd.Series, label: str, name_a: str = "model", name_b: str = "baseline"):
+    both = int((a & b).sum())
+    only_a = int((a & ~b).sum())
+    only_b = int((~a & b).sum())
+    neither = int((~a & ~b).sum())
+    res = mcnemar([[both, only_a], [only_b, neither]], exact=True)
+    print(f"{label}: both right={both}, only {name_a}={only_a}, only {name_b}={only_b}, both wrong={neither}, p={res.pvalue:.3f}")
 
