@@ -1,18 +1,15 @@
 import textwrap
 import time
 from google import genai
-from st_router.paths import get_rootdir
 import pandas as pd
-import numpy as np
-import matplotlib.pyplot as plt
-import os
 from pathlib import Path
-from dotenv import load_dotenv
 import groq
 from groq import Groq
 from time import sleep
 import json
 from google.genai import types, errors as genai_errors
+import functools
+from tqdm.auto import tqdm
 
 def make_prompt() -> str:
     """Creates the system prompt used by smart-terminal"""
@@ -71,7 +68,35 @@ def create_random_message(row: pd.Series) -> str:
 class RateLimited(Exception):
     pass
 
+def timed(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        t0 = time.perf_counter()
+        result = func(*args, **kwargs)
+        latency_s = time.perf_counter() - t0
+        return (result, latency_s)
+    return wrapper
 
+def retry(attempts: int = 5, base_wait: int = 15):
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            for attempt in range(attempts):
+                try:
+                    return func(*args, **kwargs)
+                except RateLimited:
+                    # on last attempt hand over to runllm
+                    if attempt == attempts - 1:
+                        raise
+                    wait = base_wait * (attempt + 1)
+                    tqdm.write(f"rate limited, waiting {wait}s (attempt {attempt + 1}/{attempts})")
+                    # wait for 15, 30, 45, 60 
+                    sleep(wait)
+        return wrapper
+    return decorator
+
+@retry()
+@timed
 def call_groq(client, prompt, msg, user_input, model, reasoning_effort, temperature):
     try:
         chat_completion = client.chat.completions.create(
@@ -88,7 +113,8 @@ def call_groq(client, prompt, msg, user_input, model, reasoning_effort, temperat
         raise RateLimited(str(e))
     return chat_completion.choices[0].message.content, chat_completion.to_dict()
 
-
+@retry()
+@timed
 def call_gemini(client, prompt, msg, user_input, model, reasoning_effort, temperature):
     config = types.GenerateContentConfig(
         system_instruction=prompt + "\n\n" + msg,  # Gemini takes one system instruction
@@ -103,7 +129,9 @@ def call_gemini(client, prompt, msg, user_input, model, reasoning_effort, temper
         raise
     return response.text, response.model_dump(mode="json")
 
-# TODO: Decorator for retry loop
+
+
+
 def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "openai/gpt-oss-20b",
             reasoning_effort: str | None = "low", temperature: float = 0, sleep_s: float = 2,
             provider: str = "groq", input_col: str | None = None) -> None:
@@ -122,7 +150,7 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
             done = {r["idx"] for r in map(json.loads, f) if "error" not in r}
 
     with open(out_path, "a") as f:
-        for i, (idx, row) in enumerate(df.iterrows()):
+        for idx, row in tqdm(df.iterrows(), total=len(df)):
             if idx in done:
                 continue
             sleep(sleep_s)
@@ -133,19 +161,7 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
                 user_input = "User input:\n"
 
             try:
-                for attempt in range(5):
-                    try:
-                        t0 = time.perf_counter()
-
-
-                        prediction, raw = call(client, prompt, msg, user_input, model, reasoning_effort, temperature)
-                        latency_s = time.perf_counter() - t0
-                        break
-                    except RateLimited:
-                        if attempt == 4:
-                            raise
-                        print(f"row {i}: rate limited, waiting {15 * (attempt + 1)}s")
-                        sleep(15 * (attempt + 1))
+                (prediction, raw), latency_s = call(client, prompt, msg, user_input, model, reasoning_effort, temperature)
                 blocked = (raw.get("prompt_feedback") or {}).get("block_reason")
                 if blocked is None:
                     cands = raw.get("candidates") or []
@@ -160,7 +176,6 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
                             "raw": raw,
                             "latency_s": latency_s,
                             }
-                if (i % 10 == 0): print(f"row {i} processed")
             except Exception as e:
                 row_dict = {"idx": int(idx),
                             "actual": row["cmd"],
@@ -171,3 +186,4 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
                             }
             f.write(json.dumps(row_dict, default=str) + "\n")
             f.flush()
+
