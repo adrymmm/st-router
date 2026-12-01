@@ -1,6 +1,14 @@
 import pandas as pd
 from statsmodels.stats.contingency_tables import mcnemar
+from contextlib import redirect_stdout
+import io
+from icalfa import submit_command
 import re
+import json
+import time
+from time import sleep
+from pathlib import Path
+from tqdm.auto import tqdm
 
 VALID_SET = {
     "cd", "ls", "ll", "pwd", "exit", "cat", "cp", "head", "find", "chmod", "nano", "man",
@@ -85,4 +93,38 @@ def run_mcnemar(a: pd.Series, b: pd.Series, label: str, name_a: str = "model", n
     neither = int((~a & ~b).sum())
     res = mcnemar([[both, only_a], [only_b, neither]], exact=True)
     print(f"{label}: both right={both}, only {name_a}={only_a}, only {name_b}={only_b}, both wrong={neither}, p={res.pvalue:.3f}")
+
+def run_icalfa(df: pd.DataFrame, out_path: str | Path, sleep_s: float, eval_mode: str, eval_param: str) -> None:
+    out_path = Path(out_path)
+    done = set()
+    if out_path.exists():
+        with open(out_path) as f:
+            done = {(r["idx"], r["command"]) for r in map(json.loads, f) if "error" not in r}
+    with open(out_path, "a") as f:
+        for _, row in tqdm(df.iterrows(), total=len(df)):
+            idx = int(row["idx"])
+            command = row["command"]
+            if (idx, command) in done:
+                continue
+            sleep(sleep_s)
+            t0 = time.perf_counter()
+            # create buffer for stdout and capture
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                score = submit_command(idx, command, eval_mode=eval_mode, eval_param=eval_param)
+            latency_s = time.perf_counter() - t0
+            out = buf.getvalue()
+            rec = { "idx": idx,
+                    "command": command,
+                    "eval_mode": eval_mode,
+                    "eval_param": eval_param,
+                    "latency_s": latency_s,}
+            if "Error results in score of zero" in out:
+                rec["error"] = out
+                tqdm.write(f"row {idx} failed")
+            else:
+                rec["score"] = score
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+
 
