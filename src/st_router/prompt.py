@@ -1,3 +1,4 @@
+import openai
 import textwrap
 import time
 from google import genai
@@ -97,6 +98,31 @@ def retry(attempts: int = 5, base_wait: int = 15):
 
 @retry()
 @timed
+def call_openai(client, prompt, msg, user_input, model, reasoning_effort, temperature):
+    kwargs = {}
+    if temperature is not None:
+        kwargs["temperature"] = temperature
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = reasoning_effort
+    try:
+        chat_completion = client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": prompt},
+                {"role": "system", "content": msg},
+                {"role": "user", "content": user_input},
+            ],
+            model=model,
+            **kwargs,
+        )
+    except openai.RateLimitError as e:
+        if getattr(e, "code", None) == "insufficient_quota":
+            raise
+        raise RateLimited(str(e))
+    message = chat_completion.choices[0].message
+    return message.content, chat_completion.to_dict()
+
+@retry()
+@timed
 def call_groq(client, prompt, msg, user_input, model, reasoning_effort, temperature):
     try:
         chat_completion = client.chat.completions.create(
@@ -140,6 +166,8 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
         client, call = Groq(max_retries=0), call_groq
     elif provider == "gemini":
         client, call = genai.Client(), call_gemini
+    elif provider == "openai":
+        client, call = openai.OpenAI(max_retries=0), call_openai
     else:
         raise ValueError(f"unknown provider {provider}")
 
@@ -167,6 +195,14 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
                     cands = raw.get("candidates") or []
                     if cands and cands[0].get("finish_reason") == "SAFETY":
                         blocked = "SAFETY"
+                if blocked is None:
+                    choices = raw.get("choices") or []
+                    if choices:
+                        choice_msg = choices[0].get("message") or {}
+                        if choice_msg.get("refusal"):
+                            blocked = "REFUSAL"
+                        elif choices[0].get("finish_reason") == "content_filter":
+                            blocked = "CONTENT_FILTER"
 
                 row_dict = {"idx": int(idx),
                             "actual": row["cmd"],
