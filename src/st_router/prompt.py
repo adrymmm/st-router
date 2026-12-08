@@ -64,7 +64,8 @@ def create_random_message(row: pd.Series) -> str:
             cmd_list.append(curr)
     return "Context:\n" + json.dumps({"cwd": row["wd"], "history": cmd_list}, indent=2)
 
-
+class Blocked(Exception):
+    pass
 
 class RateLimited(Exception):
     pass
@@ -118,6 +119,10 @@ def call_openai(client, prompt, msg, user_input, model, reasoning_effort, temper
         if getattr(e, "code", None) == "insufficient_quota":
             raise
         raise RateLimited(str(e))
+    except openai.BadRequestError as e:
+        if getattr(e, "code", None) == "cyber_policy":
+            raise Blocked("CYBER_POLICY") from e
+        raise
     message = chat_completion.choices[0].message
     return message.content, chat_completion.to_dict()
 
@@ -211,6 +216,15 @@ def run_llm(df: pd.DataFrame, prompt: str, out_path: str | Path, model: str = "o
                             "message": msg,
                             "raw": raw,
                             "latency_s": latency_s,
+                            }            
+                
+            except Blocked as e:
+                row_dict = {"idx": int(idx),
+                            "actual": row["cmd"],
+                            "prediction": None,
+                            "blocked": str(e),
+                            "message": msg,
+                            "raw": None,
                             }
             except Exception as e:
                 row_dict = {"idx": int(idx),
